@@ -1,6 +1,6 @@
 # SZU SRun KeepAlive — 深圳大学校园网自动登录与断网重连保活工具
 
-[![Tests](https://github.com/laixian805-tech/szu-srun-keepalive/actions/workflows/test.yml/badge.svg)](https://github.com/laixian805-tech/szu-srun-keepalive/actions/workflows/test.yml)
+[![Tests](https://github.com/AetherflowX/szu-srun-keepalive/actions/workflows/test.yml/badge.svg)](https://github.com/AetherflowX/szu-srun-keepalive/actions/workflows/test.yml)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)](#快速上手)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
@@ -40,7 +40,7 @@
 需要 **Python 3.10+**，仅依赖 `requests` 和 `psutil` 两个常用库：
 
 ```bash
-git clone https://github.com/laixian805-tech/szu-srun-keepalive.git
+git clone https://github.com/AetherflowX/szu-srun-keepalive.git
 cd szu-srun-keepalive
 pip install -r requirements.txt
 ```
