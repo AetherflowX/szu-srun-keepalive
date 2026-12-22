@@ -1,0 +1,19 @@
+# Secrets & runtime state (NEVER commit!)
+config.json
+state.json
+state.json.*.tmp
+*.log
+*.log.*
+.keepalive.lock
+*.bak*
+*.env
+.env
+
+# Python / pytest artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.DS_Store
+Thumbs.db

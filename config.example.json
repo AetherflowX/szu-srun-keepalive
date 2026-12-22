@@ -1,0 +1,6 @@
+{
+  "username": "YOUR_CAMPUS_ACCOUNT",
+  "password": "YOUR_CAMPUS_PASSWORD",
+  "portal": "https://net.szu.edu.cn",
+  "portal_fallback_ip": "172.31.63.36"
+}
