@@ -42,6 +42,7 @@ import ctypes
 import datetime
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import os
@@ -51,6 +52,7 @@ import signal
 import socket
 import ssl
 import struct
+import subprocess
 import sys
 import time
 from typing import Dict, List, Optional, Tuple
@@ -58,6 +60,7 @@ from urllib.parse import urljoin, urlparse
 
 import psutil
 import requests
+import urllib3
 from requests.adapters import HTTPAdapter
 
 if os.name == "nt":
@@ -90,7 +93,9 @@ MIN_LOGIN_GAP_SEC = 180             # 两次真实登录请求至少间隔 3 分
 STALE_ONLINE_LOGOUT_THRESHOLD = 5   # 连续 5 次命中 ip_already_online_error 且 IPv4 仍不通，触发一次注销重建
 STALE_LOGOUT_COOLDOWN_SEC = 1800    # 主动注销重建至少间隔 30 分钟
 STALE_RELOGIN_WAIT_SEC = 5.0        # 主动注销后等待门户/网关清表再重新登录的间隔秒数
+STATE_CORRUPT_COOLDOWN_SEC = 180    # state.json 损坏或无法写入时的保守冷却秒数（防绕过限流）
 WAKE_JUMP_THRESHOLD_SEC = 15.0      # 2s 分片睡眠期间墙钟跳变超过 15s 判定为休眠唤醒
+STATE_SCHEMA_VERSION = 3
 
 # 默认零门户消耗的外网 IPv4 TLS 探针（绑定物理网卡源 IP 直连，绕开 Fake-IP、TUN 与 IPv6）
 DEFAULT_EXTERNAL_TLS_PROBES: Tuple[Tuple[str, int, str], ...] = (
@@ -141,12 +146,19 @@ _VIRTUAL_IF_KEYWORDS = (
     "hyper-v", "docker", "wsl", "npcap", "loopback", "securelink",
     "bluetooth", "蓝牙", "tailscale", "zerotier", "wireguard",
     "vpn", "proxy", "virtualbox", "vbox", "miniport", "lingjing",
-    "本地连接",
+    "本地连接*",
 )
 
 _WIRELESS_IF_KEYWORDS = ("wlan", "wi-fi", "wifi", "无线")
 
 _stop_requested = False
+
+# 进程内存级护栏兜底：即使 state.json 临时损坏或写盘失败，守护进程内仍强制遵守冷却与登录间隔
+_MEM_GUARD: Dict[str, float] = {
+    "cooldown_until": 0.0,
+    "last_login_ts": 0.0,
+    "last_logout_ts": 0.0,
+}
 
 
 def _handle_signal(signum, frame) -> None:
@@ -156,14 +168,20 @@ def _handle_signal(signum, frame) -> None:
 
 # ---------------- 日志、脱敏与状态 ----------------
 def _sanitize_error(msg: object) -> str:
-    """脱敏异常文本中的 URL 查询参数与凭据字段，防止账号/签名/密码写入日志。"""
+    """脱敏异常文本与调试响应中的 URL 查询参数及凭据/签名字段，防止敏感信息写入日志。"""
     text = str(msg or "")
     # 1. 剥离 http(s)://... 或 /cgi-bin/... 后面的 ?query 参数
     text = re.sub(r"((?:https?://[^\s'\"<>]+|/cgi-bin/[^\s'\"<>]+))\?[^\s'\"<>)]*", r"\1?<redacted>", text)
-    # 2. 兜底剥离可能残留的 key=value 敏感键值对
+    # 2. 剥离 URL/文本中的 key=value 敏感键值对
     text = re.sub(
         r"(?i)\b(password|user_password|pwd|username|user_account|info|chksum|sign|challenge|token)=([^&\s'\"<>),}]+)",
         r"\1=<redacted>",
+        text,
+    )
+    # 3. 剥离 JSON 响应（如 --debug 日志）中的敏感字符串字段
+    text = re.sub(
+        r'(?i)("(?:password|user_password|pwd|username|user_account|user_name|real_name|info|chksum|sign|challenge|token)"\s*:\s*)"[^"]*"',
+        r'\1"<redacted>"',
         text,
     )
     return text
@@ -178,7 +196,8 @@ def _rotate_log_if_needed() -> None:
 
 
 def log(msg: str) -> None:
-    line = f"[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] {msg}"
+    safe_msg = _sanitize_error(msg)
+    line = f"[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] {safe_msg}"
     try:
         print(line, flush=True)
     except Exception:
@@ -205,27 +224,47 @@ def _safe_float(val, default: float = 0.0) -> float:
         return default
 
 
-def load_state() -> dict:
+def load_state_checked() -> Tuple[dict, Optional[str]]:
+    """区分“文件不存在（首次运行）”与“文件损坏/不可读（需进入保守冷却，防绕过护栏）”。"""
+    if not os.path.exists(STATE_PATH):
+        return {}, None
     try:
         with open(STATE_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
-            return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+        if not isinstance(data, dict):
+            return {}, "state.json 根节点不是有效 JSON 对象"
+        return data, None
+    except Exception as e:
+        return {}, f"读取 state.json 失败: {_sanitize_error(e)}"
 
 
-def write_state(data: dict) -> None:
+def load_state() -> dict:
+    data, _ = load_state_checked()
+    return data
+
+
+def write_state(data: dict) -> bool:
+    """原子写入 state.json，返回是否成功；同时刷新内存级护栏兜底。"""
+    payload = dict(data)
+    payload["version"] = STATE_SCHEMA_VERSION
+    _MEM_GUARD["cooldown_until"] = max(_MEM_GUARD["cooldown_until"], _safe_float(payload.get("cooldown_until"), 0.0))
+    _MEM_GUARD["last_login_ts"] = max(_MEM_GUARD["last_login_ts"], _safe_float(payload.get("last_login_ts"), 0.0))
+    _MEM_GUARD["last_logout_ts"] = max(_MEM_GUARD["last_logout_ts"], _safe_float(payload.get("last_logout_ts"), 0.0))
+
     tmp = f"{STATE_PATH}.{os.getpid()}.tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+            json.dump(payload, f, ensure_ascii=False, indent=2)
         os.replace(tmp, STATE_PATH)
-    except OSError:
+        return True
+    except OSError as e:
         try:
             if os.path.exists(tmp):
                 os.remove(tmp)
         except OSError:
             pass
+        log(f"[error] 写入 state.json 失败: {e}")
+        return False
 
 
 # ---------------- Windows DPAPI 凭据保护（可选，零外部依赖） ----------------
@@ -305,6 +344,17 @@ def protect_config_file() -> int:
         json.dump(data, f, ensure_ascii=False, indent=2)
     os.replace(tmp, CONFIG_PATH)
     print("[ok] 已使用当前 Windows 用户 DPAPI 加密 config.json 中的密码（明文 password 已移除）")
+    print("[note] 当前用户 DPAPI 仅适用于以同一 Windows 用户运行的任务（如 SZU_Campus_KeepAlive），不兼容 SYSTEM 开机任务。")
+    try:
+        chk = subprocess.run(
+            ["schtasks", "/Query", "/TN", "SZU_Campus_Boot"],
+            capture_output=True,
+            timeout=5,
+        )
+        if chk.returncode == 0:
+            print("[warn] 检测到已注册 SYSTEM 级开机任务 SZU_Campus_Boot，SYSTEM 无法解密当前用户 DPAPI 密文，请卸载该任务或改用用户级任务！")
+    except Exception:
+        pass
     return 0
 
 
@@ -613,7 +663,7 @@ def _tcp_can_reach(src_ip: str, target_ip: str, port: int = 443, timeout: float 
 
 
 def _tls_probe_one(src_ip: str, target_ip: str, port: int, sni_host: str, timeout: float = 2.5) -> bool:
-    """绑定源 IPv4 直连公网 IP 并完成完整 TLS 证书校验（绕开 TUN/Fake-IP/IPv6，防校园网劫持）。"""
+    """绑定源 IPv4 直连公网 IP 并完成 TCP + 完整 TLS 证书域名校验（绕开 TUN/Fake-IP/IPv6，防校园网劫持）。"""
     raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     raw.settimeout(timeout)
     ssock = None
@@ -701,13 +751,61 @@ class _SourceBoundAdapter(HTTPAdapter):
         super().init_poolmanager(*args, **kwargs)
 
 
+def _is_pre_send_connect_error(exc: BaseException) -> bool:
+    """仅当异常明确发生在请求送达服务器之前的建连阶段时返回 True。
+    若出现 ProtocolError / RemoteDisconnected / ReadTimeout（服务端可能已收到请求），
+    一律返回 False，杜绝重复提交有副作用的登录/注销请求。
+    """
+    if isinstance(exc, requests.exceptions.ConnectTimeout):
+        return True
+    if isinstance(exc, requests.exceptions.ReadTimeout):
+        return False
+
+    seen = set()
+    stack: List[BaseException] = [exc]
+    found_connect = False
+    while stack:
+        cur = stack.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+
+        if isinstance(cur, (urllib3.exceptions.ProtocolError, http.client.RemoteDisconnected, requests.exceptions.ReadTimeout)):
+            return False
+        if isinstance(
+            cur,
+            (
+                urllib3.exceptions.NewConnectionError,
+                urllib3.exceptions.ConnectTimeoutError,
+                ConnectionRefusedError,
+                socket.gaierror,
+            ),
+        ):
+            found_connect = True
+        name_res_err = getattr(urllib3.exceptions, "NameResolutionError", None)
+        if name_res_err is not None and isinstance(cur, name_res_err):
+            found_connect = True
+
+        reason = getattr(cur, "reason", None)
+        if isinstance(reason, BaseException):
+            stack.append(reason)
+        if isinstance(cur.__cause__, BaseException):
+            stack.append(cur.__cause__)
+        if isinstance(cur.__context__, BaseException):
+            stack.append(cur.__context__)
+        for arg in getattr(cur, "args", ()):
+            if isinstance(arg, BaseException):
+                stack.append(arg)
+    return found_connect
+
+
 class PortalClient:
     def __init__(self, src_ip: str, portal_url: str, fallback_ip: str):
         self.src_ip = src_ip
         self.portal_url = portal_url.rstrip("/")
         self.fallback_ip = fallback_ip
         parsed = urlparse(self.portal_url)
-        self.scheme = parsed.scheme or "https"
+        self.scheme = (parsed.scheme or "https").lower()
         self.host, self.target_ip, self.used_fallback = resolve_portal_ip(
             self.portal_url, self.fallback_ip, src_ip=src_ip
         )
@@ -722,7 +820,9 @@ class PortalClient:
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
         }
         if use_ip:
-            ad = _SourceBoundAdapter(self.src_ip, sni_host=self.host)
+            # 仅 HTTPS 连接池才注入 SNI/assert_hostname，避免 HTTP 门户抛 TypeError
+            sni_host = self.host if self.scheme == "https" else None
+            ad = _SourceBoundAdapter(self.src_ip, sni_host=sni_host)
             base = f"{self.scheme}://{target_ip}"
             headers["Host"] = self.host
         else:
@@ -732,26 +832,44 @@ class PortalClient:
         s.mount("https://", ad)
         return s, base, headers
 
-    def get_jsonp(self, path: str, params: dict, timeout: int = TIMEOUT) -> dict:
+    def get_jsonp(
+        self,
+        path: str,
+        params: dict,
+        timeout: int = TIMEOUT,
+        retry_on_connect_error: bool = False,
+    ) -> dict:
+        """请求门户 JSONP 接口。
+        默认 retry_on_connect_error=False（登录/注销等有副作用请求绝不盲目重试）；
+        仅只读接口（如 get_challenge / rad_user_info）允许在明确的建连阶段失败时切兜底 IP 重试一次。
+        """
+        max_attempts = 2 if (retry_on_connect_error and not self.used_fallback) else 1
         last_err: Optional[Exception] = None
-        for attempt in range(2):
-            s, base, headers = self._build_session(force_fallback=(attempt == 1))
+        for attempt in range(max_attempts):
+            use_fb = (attempt == 1)
+            s, base, headers = self._build_session(force_fallback=use_fb)
             try:
                 r = s.get(f"{base}{path}", params=params, headers=headers, timeout=timeout)
                 r.raise_for_status()
-                return parse_jsonp(r.text)
+                parsed = parse_jsonp(r.text)
+                if use_fb:
+                    # 兜底 IP 建连成功，后续变更请求直接复用该可用路径，无需重试
+                    self.used_fallback = True
+                    self.target_ip = self.fallback_ip
+                return parsed
             except (requests.exceptions.ConnectionError, requests.exceptions.ConnectTimeout) as e:
-                # 仅在建连阶段失败（请求未送达门户）时才切兜底 IP 重试，避免重复提交 login/logout
+                if not retry_on_connect_error or not _is_pre_send_connect_error(e) or attempt + 1 >= max_attempts:
+                    raise
                 last_err = e
-                if attempt == 0:
-                    time.sleep(0.3)
+                time.sleep(0.3)
             finally:
                 s.close()
         raise last_err  # type: ignore[misc]
 
     def get_text(self, path: str = "/", timeout: float = 4.0) -> Tuple[str, str]:
-        """受控同域 GET（最多跟随 3 次同门户跳转），用于动态读取 ac_id 等门户参数。"""
+        """受控同域 GET（最多跟随 3 次同门户跳转），遇到外部域名跳转立即放弃并返回空串。"""
         current_path = path if path.startswith("/") else "/" + path
+        allowed_hosts = {self.host.lower(), self.target_ip.lower(), self.fallback_ip.lower()}
         s, base, headers = self._build_session(force_fallback=False)
         try:
             final_url = f"{base}{current_path}"
@@ -768,8 +886,10 @@ class PortalClient:
                 if r.status_code in (301, 302, 303, 307, 308) and loc:
                     resolved = urljoin(f"{self.portal_url}{current_path}", loc)
                     p = urlparse(resolved)
-                    if p.hostname not in (self.host, self.target_ip, self.fallback_ip):
-                        return resolved, r.text
+                    loc_host = (p.hostname or "").lower()
+                    if loc_host not in allowed_hosts:
+                        # 拒绝采信外部域名重定向，防止从非门户来源误提取 ac_id
+                        return "", ""
                     current_path = p.path + (f"?{p.query}" if p.query else "")
                     final_url = resolved
                     continue
@@ -801,7 +921,8 @@ def discover_ac_id(client: PortalClient, cfg: dict, debug: bool = False) -> Tupl
     if cfg.get("ac_id_pinned"):
         return _safe_int(cfg.get("ac_id"), DEFAULT_AC_ID), "config"
 
-    # 1. 尝试 Captive Portal 30x 探测（适配教学楼 SZU_WLAN / 不同接入控制器）
+    # 1. 尝试 Captive Portal 30x 探测（仅采信指向门户主机/IP 或校内私网地址的重定向）
+    allowed_captive_hosts = {client.host.lower(), client.target_ip.lower(), client.fallback_ip.lower()}
     s = requests.Session()
     s.trust_env = False
     ad = _SourceBoundAdapter(client.src_ip)
@@ -814,11 +935,14 @@ def discover_ac_id(client: PortalClient, cfg: dict, debug: bool = False) -> Tupl
             allow_redirects=False,
         )
         loc = r.headers.get("Location", "")
-        acid = _extract_ac_id(loc) or _extract_ac_id(r.text[:1024])
-        if acid:
-            if debug:
-                log(f"[debug] 通过 Captive 30x 动态发现 ac_id={acid}")
-            return acid, "captive"
+        if loc:
+            loc_host = (urlparse(loc).hostname or "").lower()
+            if loc_host in allowed_captive_hosts or _is_private_dns_ip(loc_host):
+                acid = _extract_ac_id(loc)
+                if acid:
+                    if debug:
+                        log(f"[debug] 通过 Captive 30x 动态发现 ac_id={acid}")
+                    return acid, "captive"
     except Exception:
         pass
     finally:
@@ -1081,6 +1205,7 @@ def do_login(
     cfg: dict,
     debug: bool = False,
     ac_id_override: Optional[int] = None,
+    ac_src_override: Optional[str] = None,
 ) -> Tuple[str, str]:
     """返回 (result_code, detail):
     result_code in {"ok", "stale_online", "rate_limited", "proxy_banned", "device_limit", "auth_fatal", "failed"}
@@ -1094,7 +1219,8 @@ def do_login(
         return "failed", "缺少账号或密码配置 (config.json)"
 
     if ac_id_override:
-        ac_id, ac_src = ac_id_override, "reuse"
+        ac_id = ac_id_override
+        ac_src = ac_src_override or "reuse"
     else:
         ac_id, ac_src = discover_ac_id(client, cfg, debug=debug)
 
@@ -1102,6 +1228,7 @@ def do_login(
     ch = client.get_jsonp(
         "/cgi-bin/get_challenge",
         {"callback": CALLBACK, "username": username, "ip": ip, "_": t},
+        retry_on_connect_error=True,
     )
     ch_err = classify_portal_error(ch)
     if ch_err:
@@ -1195,12 +1322,12 @@ def check_once(cfg: dict, debug: bool = False, quiet_when_online: bool = False) 
     stale_cooldown = _safe_int(cfg.get("stale_logout_cooldown_sec"), STALE_LOGOUT_COOLDOWN_SEC)
     stale_wait = _safe_float(cfg.get("stale_relogin_wait_sec"), STALE_RELOGIN_WAIT_SEC)
 
-    prev = load_state()
+    prev, state_err = load_state_checked()
     prev_ip = str(prev.get("ip") or "")
     prev_stale_hits = _safe_int(prev.get("stale_online_hits"), 0)
-    last_logout_ts = _safe_float(prev.get("last_logout_ts"), 0.0)
-    prev_cooldown = _safe_float(prev.get("cooldown_until"), 0.0)
-    prev_last_login = _safe_float(prev.get("last_login_ts"), 0.0)
+    last_logout_ts = max(_safe_float(prev.get("last_logout_ts"), 0.0), _MEM_GUARD["last_logout_ts"])
+    prev_cooldown = max(_safe_float(prev.get("cooldown_until"), 0.0), _MEM_GUARD["cooldown_until"])
+    prev_last_login = max(_safe_float(prev.get("last_login_ts"), 0.0), _MEM_GUARD["last_login_ts"])
 
     found = select_primary_interface(cfg["portal"], cfg["portal_fallback_ip"], debug=debug, probes=probes)
     if not found:
@@ -1280,6 +1407,25 @@ def check_once(cfg: dict, debug: bool = False, quiet_when_online: bool = False) 
         log(f"[check] 外网和校园网门户均不可达 ({if_name} {ip})，等待链路恢复")
         return "no_network", info
 
+    # 若 state.json 存在但损坏/不可读，绝不当作首次运行放行登录，强制进入保守冷却防绕过限流护栏
+    if state_err:
+        corrupt_cd = max(prev_cooldown, now_ts + STATE_CORRUPT_COOLDOWN_SEC)
+        _MEM_GUARD["cooldown_until"] = max(_MEM_GUARD["cooldown_until"], corrupt_cd)
+        info = {
+            "time": now_str,
+            "state": "state_error",
+            "interface": if_name,
+            "ip": ip,
+            "cooldown_until": corrupt_cd,
+            "last_login_ts": prev_last_login,
+            "stale_online_hits": 0,
+            "last_logout_ts": last_logout_ts,
+            "detail": f"状态文件异常，进入保守冷却: {state_err}",
+        }
+        write_state(info)
+        log(f"[error] {state_err} -> 进入保守冷却 {STATE_CORRUPT_COOLDOWN_SEC}s，暂停本次认证")
+        return "cooldown", info
+
     # 防限流护栏检查: 若处于门户限流冷却期或距上次登录不足最小间隔，绝不硬打门户
     cooldown_until = prev_cooldown
     if now_ts < cooldown_until:
@@ -1318,11 +1464,33 @@ def check_once(cfg: dict, debug: bool = False, quiet_when_online: bool = False) 
         log(f"[guard] 距上次登录不足 {min_login_gap}s，暂缓重登 (剩 {remain}s)")
         return "cooldown", info
 
-    # 确认真断网且未在冷却期 -> 发起 1 次登录
+    # 认证前先落盘登录时间戳；若 state.json 不可写，则放弃变更门户状态，防止冷却无法持久化
+    preflight_info = {
+        "time": now_str,
+        "state": "authenticating",
+        "interface": if_name,
+        "ip": ip,
+        "cooldown_until": cooldown_until,
+        "last_login_ts": now_ts,
+        "stale_online_hits": stale_hits_for_ip,
+        "last_logout_ts": last_logout_ts,
+        "detail": "发起校园网认证重连",
+    }
+    if not write_state(preflight_info):
+        fail_cd = now_ts + STATE_CORRUPT_COOLDOWN_SEC
+        _MEM_GUARD["cooldown_until"] = max(_MEM_GUARD["cooldown_until"], fail_cd)
+        preflight_info["state"] = "state_error"
+        preflight_info["cooldown_until"] = fail_cd
+        preflight_info["detail"] = "无法持久化 state.json，已中止本次认证以防限流护栏失效"
+        log(f"[error] 无法持久化 state.json，放弃本次登录并冷却 {STATE_CORRUPT_COOLDOWN_SEC}s")
+        return "cooldown", preflight_info
+
+    # 确认真断网、未在冷却期且护栏已落盘 -> 动态发现 ac_id 并贯穿本次登录/注销流程
     log(f"[offline] 检测到外网已断 ({if_name} {ip}) -> 发起校园网认证重连")
     client = PortalClient(ip, cfg["portal"], cfg["portal_fallback_ip"])
+    ac_id, ac_src = discover_ac_id(client, cfg, debug=debug)
     try:
-        code, detail = do_login(client, cfg, debug=debug)
+        code, detail = do_login(client, cfg, debug=debug, ac_id_override=ac_id, ac_src_override=ac_src)
     except Exception as e:
         code, detail = "failed", _sanitize_error(e)
 
@@ -1335,10 +1503,10 @@ def check_once(cfg: dict, debug: bool = False, quiet_when_online: bool = False) 
             if logout_remain <= 0:
                 log(
                     f"[stale] 连续 {new_stale_hits} 次命中 ip_already_online_error 且外网仍未通 "
-                    f"({if_name} {ip}) -> 主动注销僵尸会话并重连"
+                    f"({if_name} {ip}, ac_id={ac_id}) -> 主动注销僵尸会话并重连"
                 )
                 try:
-                    lo_code, lo_detail = do_logout(client, cfg, debug=debug)
+                    lo_code, lo_detail = do_logout(client, cfg, debug=debug, ac_id_override=ac_id)
                 except Exception as e:
                     lo_code, lo_detail = "failed", _sanitize_error(e)
                 last_logout_ts = time.time()
@@ -1353,7 +1521,7 @@ def check_once(cfg: dict, debug: bool = False, quiet_when_online: bool = False) 
                     )
                     time.sleep(stale_wait)
                     try:
-                        code, detail = do_login(client, cfg, debug=debug)
+                        code, detail = do_login(client, cfg, debug=debug, ac_id_override=ac_id, ac_src_override=ac_src)
                     except Exception as e:
                         code, detail = "failed", f"注销后重登异常: {_sanitize_error(e)}"
                     if code == "ok":
@@ -1404,6 +1572,7 @@ def check_once(cfg: dict, debug: bool = False, quiet_when_online: bool = False) 
         "state": state_name,
         "interface": if_name,
         "ip": ip,
+        "ac_id": ac_id,
         "cooldown_until": new_cooldown,
         "last_login_ts": time.time(),
         "stale_online_hits": new_stale_hits,
@@ -1451,7 +1620,7 @@ def print_status(cfg: dict, query_portal: bool = False, debug: bool = False) -> 
     if query_portal and portal_ok:
         client = PortalClient(ip, cfg["portal"], cfg["portal_fallback_ip"])
         try:
-            st = client.get_jsonp("/cgi-bin/rad_user_info", {"callback": CALLBACK})
+            st = client.get_jsonp("/cgi-bin/rad_user_info", {"callback": CALLBACK}, retry_on_connect_error=True)
             if is_rate_limited(st):
                 print(f"[portal] 门户正处于限流冷却中 (error={st.get('error')})")
             else:

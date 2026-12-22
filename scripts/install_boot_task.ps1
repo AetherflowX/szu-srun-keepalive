@@ -21,6 +21,14 @@ if (-not (Test-Path -LiteralPath $script)) {
     throw "未找到脚本: $script"
 }
 
+$configPath = Join-Path $repoRoot "config.json"
+if (Test-Path -LiteralPath $configPath) {
+    $cfgJson = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction SilentlyContinue
+    if ($cfgJson -and $cfgJson.password_dpapi -and -not $cfgJson.password) {
+        throw "检测到 config.json 已使用当前用户 DPAPI 加密 (password_dpapi)，SYSTEM 账户无法解密！请改用 scripts/install_user_task.ps1。"
+    }
+}
+
 if (-not $PythonwPath) {
     $cmd = Get-Command pythonw.exe -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($cmd -and (Test-Path -LiteralPath $cmd.Source)) {

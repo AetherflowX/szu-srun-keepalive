@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import http.client
 import importlib.util
 import os
 import socket
@@ -8,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 import requests
+import urllib3
 
 
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / "szu_keepalive.py"
@@ -27,6 +29,9 @@ def mod(tmp_path, monkeypatch):
     monkeypatch.setattr(m, "STATE_PATH", str(tmp_path / "state.json"))
     monkeypatch.setattr(m, "LOG_PATH", str(tmp_path / "szu_keepalive.log"))
     monkeypatch.setattr(m.time, "sleep", lambda _s: None)
+    m._MEM_GUARD["cooldown_until"] = 0.0
+    m._MEM_GUARD["last_login_ts"] = 0.0
+    m._MEM_GUARD["last_logout_ts"] = 0.0
     return m
 
 
@@ -64,7 +69,7 @@ def test_five_consecutive_stale_hits_trigger_dm_logout_and_relogin(mod, monkeypa
         def __init__(self, src_ip, portal_url, fallback_ip):
             self.src_ip = src_ip
 
-        def get_jsonp(self, path, params, timeout=6):
+        def get_jsonp(self, path, params, timeout=6, retry_on_connect_error=False):
             calls.append((path, dict(params)))
             if path == "/cgi-bin/get_challenge":
                 return {"challenge": "tok123", "client_ip": self.src_ip}
@@ -124,7 +129,7 @@ def test_logout_cooldown_prevents_repeated_logout_during_upstream_outage(mod, mo
         def __init__(self, src_ip, portal_url, fallback_ip):
             self.src_ip = src_ip
 
-        def get_jsonp(self, path, params, timeout=6):
+        def get_jsonp(self, path, params, timeout=6, retry_on_connect_error=False):
             if path == "/cgi-bin/get_challenge":
                 return {"challenge": "tok123", "client_ip": self.src_ip}
             if path == "/cgi-bin/srun_portal" and params.get("action") == "login":
@@ -175,7 +180,7 @@ def test_dm_failure_falls_back_to_normal_srun_portal_logout(mod, monkeypatch):
         def __init__(self, src_ip, portal_url, fallback_ip):
             self.src_ip = src_ip
 
-        def get_jsonp(self, path, params, timeout=6):
+        def get_jsonp(self, path, params, timeout=6, retry_on_connect_error=False):
             seen_paths.append((path, params.get("action")))
             if path == "/cgi-bin/get_challenge":
                 return {"challenge": "tok123", "client_ip": self.src_ip}
@@ -215,7 +220,7 @@ def test_rate_limit_during_logout_aborts_relogin_immediately(mod, monkeypatch):
         def __init__(self, src_ip, portal_url, fallback_ip):
             self.src_ip = src_ip
 
-        def get_jsonp(self, path, params, timeout=6):
+        def get_jsonp(self, path, params, timeout=6, retry_on_connect_error=False):
             if path == "/cgi-bin/get_challenge":
                 return {"challenge": "tok123", "client_ip": self.src_ip}
             if path == "/cgi-bin/srun_portal" and params.get("action") == "login":
@@ -261,7 +266,7 @@ def test_ip_change_and_online_reset_stale_counter(mod, monkeypatch):
         def __init__(self, src_ip, portal_url, fallback_ip):
             self.src_ip = src_ip
 
-        def get_jsonp(self, path, params, timeout=6):
+        def get_jsonp(self, path, params, timeout=6, retry_on_connect_error=False):
             if path == "/cgi-bin/get_challenge":
                 return {"challenge": "tok123", "client_ip": self.src_ip}
             if path == "/cgi-bin/srun_portal" and params.get("action") == "login":
@@ -287,11 +292,43 @@ def test_parse_jsonp_handles_string_and_plain_logout_ok(mod):
         mod.parse_jsonp("<html><body>502 Bad Gateway</body></html>")
 
 
-def test_get_jsonp_retries_only_on_connection_error_not_read_timeout_or_parse_error(mod, monkeypatch):
+def test_get_jsonp_retries_only_on_pre_send_connect_error_and_readonly_only(mod, monkeypatch):
     monkeypatch.setattr(mod, "resolve_portal_ip", lambda u, fb, src_ip=None: ("net.szu.edu.cn", "172.31.63.36", False))
     client = mod.PortalClient("172.31.0.10", "https://net.szu.edu.cn", "172.31.63.36")
 
     attempts = []
+
+    # 1) Mutating login/logout (default retry_on_connect_error=False) MUST NOT retry even on ConnectTimeout/NewConnectionError
+    class ConnectTimeoutSession:
+        def get(self, url, **kw):
+            attempts.append(url)
+            raise requests.exceptions.ConnectTimeout("connect timeout")
+        def close(self):
+            pass
+
+    monkeypatch.setattr(client, "_build_session", lambda force_fallback=False: (ConnectTimeoutSession(), "https://net.szu.edu.cn", {}))
+    with pytest.raises(requests.exceptions.ConnectTimeout):
+        client.get_jsonp("/cgi-bin/srun_portal", {"action": "login"})
+    assert len(attempts) == 1
+
+    # 2) Even for read-only calls (retry_on_connect_error=True), ProtocolError / RemoteDisconnected MUST NOT retry
+    attempts.clear()
+
+    class RemoteDiscSession:
+        def get(self, url, **kw):
+            attempts.append(url)
+            proto = urllib3.exceptions.ProtocolError("Connection aborted.", http.client.RemoteDisconnected("closed"))
+            raise requests.exceptions.ConnectionError(proto)
+        def close(self):
+            pass
+
+    monkeypatch.setattr(client, "_build_session", lambda force_fallback=False: (RemoteDiscSession(), "https://net.szu.edu.cn", {}))
+    with pytest.raises(requests.exceptions.ConnectionError):
+        client.get_jsonp("/cgi-bin/get_challenge", {}, retry_on_connect_error=True)
+    assert len(attempts) == 1
+
+    # 3) ReadTimeout MUST NOT retry
+    attempts.clear()
 
     class ReadTimeoutSession:
         def get(self, url, **kw):
@@ -302,9 +339,10 @@ def test_get_jsonp_retries_only_on_connection_error_not_read_timeout_or_parse_er
 
     monkeypatch.setattr(client, "_build_session", lambda force_fallback=False: (ReadTimeoutSession(), "https://net.szu.edu.cn", {}))
     with pytest.raises(requests.exceptions.ReadTimeout):
-        client.get_jsonp("/cgi-bin/srun_portal", {"action": "login"})
+        client.get_jsonp("/cgi-bin/get_challenge", {}, retry_on_connect_error=True)
     assert len(attempts) == 1
 
+    # 4) Non-JSON HTML (ValueError) MUST NOT retry
     attempts.clear()
 
     class HtmlResp:
@@ -324,6 +362,7 @@ def test_get_jsonp_retries_only_on_connection_error_not_read_timeout_or_parse_er
         client.get_jsonp("/cgi-bin/rad_user_dm", {"ip": "172.31.0.10"})
     assert len(attempts) == 1
 
+    # 5) Read-only call WITH explicit pre-send NewConnectionError SHOULD retry once via fallback & promote used_fallback
     attempts.clear()
     fallbacks = []
 
@@ -332,24 +371,27 @@ def test_get_jsonp_retries_only_on_connection_error_not_read_timeout_or_parse_er
         def raise_for_status(self):
             pass
 
-    class ConnFailThenOkSession:
+    class PreSendFailThenOkSession:
         def __init__(self, fb):
             self.fb = fb
         def get(self, url, **kw):
             attempts.append(url)
             if not self.fb:
-                raise requests.exceptions.ConnectionError("dns/connect fail")
+                nc = urllib3.exceptions.NewConnectionError(None, "Failed to establish a new connection")
+                mr = urllib3.exceptions.MaxRetryError(None, url, reason=nc)
+                raise requests.exceptions.ConnectionError(mr)
             return OkResp()
         def close(self):
             pass
 
     def fake_build(force_fallback=False):
         fallbacks.append(force_fallback)
-        return ConnFailThenOkSession(force_fallback), ("https://172.31.63.36" if force_fallback else "https://net.szu.edu.cn"), {}
+        return PreSendFailThenOkSession(force_fallback), ("https://172.31.63.36" if force_fallback else "https://net.szu.edu.cn"), {}
 
     monkeypatch.setattr(client, "_build_session", fake_build)
-    assert client.get_jsonp("/cgi-bin/get_challenge", {}) == {"error": "ok"}
+    assert client.get_jsonp("/cgi-bin/get_challenge", {}, retry_on_connect_error=True) == {"error": "ok"}
     assert fallbacks == [False, True]
+    assert client.used_fallback is True
 
 
 def test_virtual_if_filters_yuelink_even_on_campus_subnet(mod, monkeypatch):
@@ -388,7 +430,7 @@ def test_corrupted_state_json_and_fresh_now_ts_do_not_crash(mod, monkeypatch):
     monkeypatch.setattr(mod, "has_external_internet", slow_probe)
     login_called = [False]
 
-    def fake_login(client, cfg, debug=False, ac_id_override=None):
+    def fake_login(client, cfg, debug=False, ac_id_override=None, ac_src_override=None):
         login_called[0] = True
         return "ok", "ok"
 
@@ -461,7 +503,7 @@ def test_device_limit_e2620_triggers_15min_cooldown(mod, monkeypatch):
     class FakeClient:
         def __init__(self, src_ip, portal_url, fallback_ip):
             self.src_ip = src_ip
-        def get_jsonp(self, path, params, timeout=6):
+        def get_jsonp(self, path, params, timeout=6, retry_on_connect_error=False):
             if path == "/cgi-bin/get_challenge":
                 return {"challenge": "tok1", "client_ip": self.src_ip}
             return {"error": "login_error", "ecode": "E2620", "error_msg": "already_online_limit"}
@@ -563,3 +605,159 @@ def test_daemon_wake_jump_triggers_immediate_recheck(mod, monkeypatch, tmp_path)
     assert mod.run_daemon(make_cfg(), interval=60) == 0
     assert calls[0] == 2
     assert "[wake] 检测到系统休眠唤醒" in Path(mod.LOG_PATH).read_text(encoding="utf-8")
+
+
+# ---------------- v3.1 Peer-Review Hardening Tests ----------------
+
+def test_corrupted_state_json_enters_conservative_cooldown_without_login(mod, monkeypatch):
+    now = [1_800_000_000.0]
+    monkeypatch.setattr(mod.time, "time", lambda: now[0])
+    monkeypatch.setattr(mod, "select_primary_interface", lambda *a, **kw: ("Ethernet", "172.31.0.10", True))
+    monkeypatch.setattr(mod, "has_external_internet", lambda ip, debug=False, probes=None: (False, ""))
+
+    # Truncated / corrupted JSON on disk
+    Path(mod.STATE_PATH).write_text('{"cooldown_until": 9999999999', encoding="utf-8")
+
+    login_called = [False]
+    monkeypatch.setattr(mod, "do_login", lambda *a, **kw: (login_called.__setitem__(0, True), ("ok", "ok"))[1])
+
+    code, info = mod.check_once(make_cfg())
+    assert code == "cooldown"
+    assert info["state"] == "state_error"
+    assert info["cooldown_until"] >= now[0] + mod.STATE_CORRUPT_COOLDOWN_SEC - 1
+    assert login_called[0] is False
+
+
+def test_write_state_failure_aborts_login_and_sets_memory_guard(mod, monkeypatch):
+    now = [1_800_000_000.0]
+    monkeypatch.setattr(mod.time, "time", lambda: now[0])
+    monkeypatch.setattr(mod, "select_primary_interface", lambda *a, **kw: ("Ethernet", "172.31.0.10", True))
+    monkeypatch.setattr(mod, "has_external_internet", lambda ip, debug=False, probes=None: (False, ""))
+    monkeypatch.setattr(mod, "write_state", lambda data: False)
+
+    login_called = [False]
+    monkeypatch.setattr(mod, "do_login", lambda *a, **kw: (login_called.__setitem__(0, True), ("ok", "ok"))[1])
+
+    code, info = mod.check_once(make_cfg())
+    assert code == "cooldown"
+    assert info["state"] == "state_error"
+    assert login_called[0] is False
+    assert mod._MEM_GUARD["cooldown_until"] >= now[0] + mod.STATE_CORRUPT_COOLDOWN_SEC - 1
+
+
+def test_log_universally_sanitizes_logout_error_and_debug_json(mod):
+    mod.log('[logout] 失败: https://net.szu.edu.cn/cgi-bin/rad_user_dm?username=100001&sign=SIG_LEAK_999')
+    mod.log('[debug] login 响应: {"error":"fail","user_name":"U999","password":"PWD_LEAK_888","sign":"S777","error_msg":"err?user_password=TOPSECRET"}')
+    text = Path(mod.LOG_PATH).read_text(encoding="utf-8")
+    for leaked in ("100001", "SIG_LEAK_999", "U999", "PWD_LEAK_888", "S777", "TOPSECRET"):
+        assert leaked not in text
+
+
+def test_dynamic_ac_id_propagates_to_fallback_logout_during_stale_heal(mod, monkeypatch):
+    now = [1_800_000_000.0]
+    monkeypatch.setattr(mod.time, "time", lambda: now[0])
+    monkeypatch.setattr(mod, "select_primary_interface", lambda *a, **kw: ("Ethernet", "172.31.0.10", True))
+    monkeypatch.setattr(mod, "discover_ac_id", lambda client, cfg, debug=False: (19, "portal"))
+
+    healed = [False]
+    monkeypatch.setattr(
+        mod,
+        "has_external_internet",
+        lambda ip, debug=False, probes=None: (True, "dns.alidns.com") if healed[0] else (False, ""),
+    )
+
+    logout_acids = []
+    login_acids = []
+
+    class FakeClient:
+        def __init__(self, src_ip, portal_url, fallback_ip):
+            self.src_ip = src_ip
+        def get_jsonp(self, path, params, timeout=6, retry_on_connect_error=False):
+            if path == "/cgi-bin/get_challenge":
+                return {"challenge": "tok19", "client_ip": self.src_ip}
+            if path == "/cgi-bin/srun_portal" and params.get("action") == "login":
+                login_acids.append(params.get("ac_id"))
+                return {"error": "ok", "suc_msg": "login_ok" if healed[0] else "ip_already_online_error"}
+            if path == "/cgi-bin/rad_user_dm":
+                return {"error": "dm_disabled"}
+            if path == "/cgi-bin/srun_portal" and params.get("action") == "logout":
+                logout_acids.append(params.get("ac_id"))
+                healed[0] = True
+                return {"error": "ok", "suc_msg": "logout_ok"}
+            raise AssertionError((path, params))
+
+    monkeypatch.setattr(mod, "PortalClient", FakeClient)
+    mod.write_state({
+        "ip": "172.31.0.10",
+        "last_login_ts": now[0] - 200,
+        "stale_online_hits": 4,
+        "last_logout_ts": 0,
+    })
+
+    code, info = mod.check_once(make_cfg(pinned=False))
+    assert code == "reconnected"
+    assert logout_acids == [19]
+    assert login_acids == [19, 19]
+    assert info["ac_id"] == 19
+
+
+def test_http_portal_fallback_does_not_raise_assert_hostname_typeerror(mod, monkeypatch):
+    monkeypatch.setattr(mod, "resolve_portal_ip", lambda u, fb, src_ip=None: ("portal.example", "127.0.0.1", True))
+    client = mod.PortalClient("127.0.0.1", "http://portal.example", "127.0.0.1")
+    s, base, headers = client._build_session(force_fallback=True)
+    try:
+        assert base == "http://127.0.0.1"
+        assert headers["Host"] == "portal.example"
+        adapter = s.get_adapter("http://127.0.0.1")
+        assert adapter.sni_host is None
+        # Instantiate actual HTTP connection pool to prove assert_hostname is NOT injected
+        pool = adapter.poolmanager.connection_from_url("http://127.0.0.1:80")
+        conn = pool._new_conn()
+        assert conn is not None
+    finally:
+        s.close()
+
+
+def test_legacy_local_area_connection_kept_while_wifi_direct_star_filtered(mod, monkeypatch):
+    fake_stats = {
+        "本地连接* 1": SimpleNamespace(isup=True),
+        "本地连接* 2": SimpleNamespace(isup=True),
+        "本地连接": SimpleNamespace(isup=True),
+    }
+    fake_addrs = {
+        "本地连接* 1": [SimpleNamespace(family=socket.AF_INET, address="172.31.0.99")],
+        "本地连接* 2": [SimpleNamespace(family=socket.AF_INET, address="172.31.0.98")],
+        "本地连接": [SimpleNamespace(family=socket.AF_INET, address="172.31.0.10")],
+    }
+    monkeypatch.setattr(mod.psutil, "net_if_stats", lambda: fake_stats)
+    monkeypatch.setattr(mod.psutil, "net_if_addrs", lambda: fake_addrs)
+    assert mod.list_physical_candidates() == [("本地连接", "172.31.0.10", False)]
+
+
+def test_external_redirect_ac_id_is_rejected(mod, monkeypatch):
+    monkeypatch.setattr(mod, "resolve_portal_ip", lambda u, fb, src_ip=None: ("net.szu.edu.cn", "172.31.63.36", False))
+    client = mod.PortalClient("172.31.0.10", "https://net.szu.edu.cn", "172.31.63.36")
+
+    # 1) get_text() rejects external redirect
+    class ExternalRedirResp:
+        status_code = 302
+        url = "https://net.szu.edu.cn/"
+        headers = {"Location": "https://evil.example/login?ac_id=999"}
+        text = "ac_id=999"
+
+    class ExternalRedirSession:
+        def get(self, *a, **kw): return ExternalRedirResp()
+        def close(self): pass
+
+    monkeypatch.setattr(client, "_build_session", lambda force_fallback=False: (ExternalRedirSession(), "https://net.szu.edu.cn", {}))
+    assert client.get_text("/") == ("", "")
+
+    # 2) discover_ac_id() rejects external captive redirect too and falls back safely to default 12
+    class CaptiveEvilSession:
+        trust_env = True
+        def mount(self, *a, **kw): pass
+        def get(self, *a, **kw): return ExternalRedirResp()
+        def close(self): pass
+
+    monkeypatch.setattr(mod.requests, "Session", CaptiveEvilSession)
+    assert mod.discover_ac_id(client, make_cfg(pinned=False)) == (12, "default")
